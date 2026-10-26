@@ -9,7 +9,8 @@ Protocol:
   SIGUSR1 end of dictation: flush the tail, emit EOT, reset decoder state
   stdout  incremental transcript deltas, one line each, prefixed "+" —
           append-only by construction (RNNT never revises emitted tokens);
-          a line containing only "\\x04" marks end-of-dictation (EOT)
+          a line containing only "\\x04" marks end-of-dictation (EOT);
+          a single "ready" line is printed once the model is loaded
   stderr  diagnostics
 """
 
@@ -20,8 +21,15 @@ import sys
 import threading
 import time
 
-import numpy as np
-import torch
+# SIGUSR1 = "end of dictation". Install the handler BEFORE the heavy imports and the
+# ~20 s model load: Python's default action for SIGUSR1 is to terminate, so a stop that
+# arrived while we were still loading used to kill the fresh helper (2026-10-26, after a
+# CUDA OOM respawn). Now it only raises a flag that the main loop honours once ready.
+flush_req = threading.Event()
+signal.signal(signal.SIGUSR1, lambda *_: flush_req.set())
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
 MODEL_NAME = os.environ.get("NEMOTRON_MODEL", "nvidia/nemotron-speech-streaming-en-0.6b")
 RATE = 16000
@@ -31,6 +39,7 @@ STEP_BYTES = RATE * 2 * STEP_MS // 1000
 RIGHT_CTX = int(os.environ.get("NEMOTRON_RIGHT_CONTEXT", "1"))
 HOLD = 2   # right-edge mel frames shift as audio grows; hold them back
 EOT = "\x04"
+READY = "ready"  # stdout line once the model is loaded (deltas always start with "+")
 
 
 def log(msg):
@@ -142,15 +151,39 @@ def main():
     scfg = model.encoder.streaming_cfg
     log(f"ready in {time.monotonic() - t0:.1f}s on {device} "
         f"(chunk={scfg.chunk_size}, shift={scfg.shift_size}, norm={online_norm})")
+    print(READY, flush=True)  # lets the daemon know taps can be served now
 
-    flush_req = threading.Event()
-    signal.signal(signal.SIGUSR1, lambda *_: flush_req.set())
+    if flush_req.is_set():
+        # A whole dictation started AND stopped while we were loading. Its audio is
+        # sitting in the stdin pipe (parec is gone, so the pipe holds all of it):
+        # decode it in one go and finish that utterance properly instead of dropping it.
+        log("stop arrived during model load: flushing the audio queued meanwhile")
+        pending = b""
+        os.set_blocking(0, False)
+        try:
+            while True:
+                d = os.read(0, 1 << 16)
+                if not d:
+                    break
+                pending += d
+        except BlockingIOError:
+            pass
+        finally:
+            os.set_blocking(0, True)
+        take = len(pending) & ~1
+        dec.feed(pending[:take], final=True)
+        print(EOT, flush=True)
+        log(f"dictation done (late): {dec.step} steps, {len(dec.emitted)} chars")
+        dec.reset()
+        flush_req.clear()
 
     q = queue.Queue()
+    last_data = [time.monotonic()]  # when stdin last produced bytes
 
     def reader():
         while True:
-            d = os.read(0, STEP_BYTES)
+            d = os.read(0, 1 << 16)
+            last_data[0] = time.monotonic()
             q.put(d)
             if not d:
                 return
@@ -169,7 +202,13 @@ def main():
         except queue.Empty:
             pass
 
-        if flush_req.is_set() and q.empty():
+        # Flush only once stdin has been quiet for a moment: q.empty() alone is
+        # true between two reads of a big backlog (dictation started while the
+        # model was loading), which used to cut the utterance after <1 s and
+        # decode the rest as a stray second one. The daemon waits 0.4 s before
+        # signalling, so in the normal case this costs nothing.
+        if (flush_req.is_set() and time.monotonic() - last_data[0] > 0.15
+                and q.empty()):
             # drain anything that raced in between the check and now
             try:
                 while True:

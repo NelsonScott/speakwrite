@@ -17,6 +17,11 @@ Environment=DICTATE_MODEL=large-v3
 Environment=DICTATE_LANG=en
 Restart=on-failure
 RestartSec=3
+# Signal only the daemon on stop: it closes the live dictation, lets an in-flight
+# `ydotool type` finish its key-up, and releases every key before exiting. With the
+# default control-group kill a restart mid-typing left a key held (2026-10-26).
+KillMode=mixed
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

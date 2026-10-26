@@ -23,6 +23,7 @@ Config via environment (all optional):
     DICTATE_NO_TYPE    if set, print transcript instead of typing (testing)
     DICTATE_INPUT_CMD  override mic capture command (testing; must emit raw
                        s16le 16kHz mono on stdout)
+    DICTATE_NO_ESC     if set, don't watch the keyboard for Esc (testing)
     YDOTOOL_SOCKET     must match the running ydotoold instance
 """
 
@@ -144,14 +145,41 @@ def type_text(text, raw_delta=False):
         return
     if not text:
         return
-    env = dict(os.environ)
-    env.setdefault("YDOTOOL_SOCKET", os.path.join(RUNTIME_DIR, ".ydotool_socket"))
     # 5ms/char: fast but not so fast that Electron apps drop characters.
     subprocess.run(
         ["ydotool", "type", "--key-delay", os.environ.get("DICTATE_KEY_DELAY", "5"),
          "--", text],
-        env=env, check=True,
+        env=ydotool_env(), check=True,
     )
+
+
+def ydotool_env():
+    env = dict(os.environ)
+    env.setdefault("YDOTOOL_SOCKET", os.path.join(RUNTIME_DIR, ".ydotool_socket"))
+    return env
+
+
+def release_all_keys():
+    """Key-up every keycode ydotool could have left down.
+
+    `ydotool type` is press/release pairs; if the client dies between the two
+    (daemon killed mid-typing, 2026-10-26: a restart landed during a dictation
+    and the focused app got hundreds of 'r's) the key stays held in ydotoold's
+    uinput device. Releasing a key that is not down is dropped by the kernel,
+    so blanket releases are safe. Run at startup (after a crash of the previous
+    instance), on shutdown and after a helper crash.
+    """
+    if NO_TYPE:
+        print("WOULD RELEASE ALL KEYS", flush=True)
+        return
+    try:
+        subprocess.run(
+            ["ydotool", "key", "-d", "0", *[f"{code}:0" for code in range(1, 128)]],
+            env=ydotool_env(), check=False, timeout=5,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        print(f"release_all_keys failed: {e!r}", flush=True)
 
 
 def esc_watcher(stop_evt):
@@ -161,6 +189,8 @@ def esc_watcher(stop_evt):
     output device (readable via a udev uaccess rule). On Esc we poke our
     own FIFO with 'c'; the main loop turns that into a cancel.
     """
+    if os.environ.get("DICTATE_NO_ESC"):
+        return  # test instances must not react to the real keyboard
     try:
         from evdev import InputDevice, ecodes, list_devices
         import select
@@ -174,9 +204,7 @@ def esc_watcher(stop_evt):
                 for ev in d.read():
                     if (ev.type == ecodes.EV_KEY
                             and ev.code == ecodes.KEY_ESC and ev.value == 1):
-                        fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
-                        os.write(fd, b"c")
-                        os.close(fd)
+                        poke_fifo(b"c")
                         return
     except Exception as e:
         print(f"esc watcher unavailable: {e!r}", flush=True)
@@ -285,10 +313,31 @@ class Session:
         return self.typed_anything
 
 
+def poke_fifo(byte):
+    """Send a control byte to our own FIFO so the main loop acts on it."""
+    try:
+        fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, byte)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print(f"fifo poke {byte!r} failed: {e!r}", flush=True)
+
+
 class NemotronHelper:
-    """Long-lived streaming STT subprocess (loads once, serves many dictations)."""
+    """Long-lived streaming STT subprocess (loads once, serves many dictations).
+
+    One reader thread owns the helper's stdout for its whole life and hands lines
+    to whichever NemotronSession is attached. When stdout hits EOF the helper is
+    dead (CUDA OOM when Ollama hogs the GPU, 2026-10-26): the live session, if
+    any, is released and the main loop is poked with 'x' so it ends the
+    dictation cleanly and respawns us. Before this, a mid-utterance death left
+    "Dictating…" hanging until Esc.
+    """
 
     EOT = "\x04"
+    READY = "ready"
 
     def __init__(self):
         self.proc = subprocess.Popen(
@@ -296,9 +345,58 @@ class NemotronHelper:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=None,  # inherit: helper diagnostics land in our journal
         )
+        self.ready = threading.Event()
+        self.session = None  # NemotronSession currently receiving deltas
+        self.reader = threading.Thread(target=self._read_stdout, daemon=True)
+        self.reader.start()
+        print(f"nemotron helper spawned (pid {self.proc.pid})", flush=True)
 
     def alive(self):
         return self.proc.poll() is None
+
+    def wait_ready(self, timeout):
+        """True once the model is loaded; False on timeout or if the helper died."""
+        deadline = time.monotonic() + timeout
+        while not self.ready.is_set():
+            if not self.alive() or time.monotonic() >= deadline:
+                return False
+            self.ready.wait(0.25)
+        return True
+
+    def close(self):
+        """Release our end of a dead (or doomed) helper without the
+        'Exception ignored ... BrokenPipeError' finalizer noise."""
+        for f in (self.proc.stdin, self.proc.stdout):
+            try:
+                f.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        try:
+            self.proc.wait(timeout=2)
+        except Exception:
+            pass
+
+    def _read_stdout(self):
+        for raw in self.proc.stdout:
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            if line == self.READY:
+                self.ready.set()
+                continue
+            s = self.session
+            if s is not None:
+                s.handle_line(line)
+            # else: output with no live dictation (e.g. a late flush) is dropped
+        # EOF: the helper is gone.
+        try:
+            rc = self.proc.wait(timeout=5)
+        except Exception:
+            rc = None
+        print(f"nemotron helper exited (rc={rc})", flush=True)
+        self.ready.set()  # unblock anyone in wait_ready(); alive() says the truth
+        s = self.session
+        if s is not None:
+            s.helper_died()
+        poke_fifo(b"x")
 
 
 class NemotronSession:
@@ -309,58 +407,106 @@ class NemotronSession:
         self.helper = helper
         self.discard = False
         self.typed_anything = False
+        self.crashed = False
         self.done_evt = threading.Event()
         self.stop_evt = threading.Event()  # for the esc watcher
         self.rec = subprocess.Popen(
             INPUT_CMD, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
+        helper.session = self
         self.pump = threading.Thread(target=self._pump, daemon=True)
-        self.typer = threading.Thread(target=self._type_deltas, daemon=True)
         self.escwatch = threading.Thread(
             target=esc_watcher, args=(self.stop_evt,), daemon=True)
         self.pump.start()
-        self.typer.start()
         self.escwatch.start()
 
+    def _write(self, data):
+        try:
+            self.helper.proc.stdin.write(data)
+            self.helper.proc.stdin.flush()
+            return True
+        except (BrokenPipeError, ValueError, OSError):
+            # Helper gone mid-utterance; the stdout reader reports it.
+            print("audio pump: helper pipe closed", flush=True)
+            return False
+
     def _pump(self):
+        # While the helper is still loading, hold audio here rather than blocking
+        # on its stdin pipe: over the per-user pipe-pages limit (Chrome…) a pipe
+        # is a single 8 KB page, and a blocked pump leaves the rest of the speech
+        # stranded in parec, lost when the stop tap kills it.
+        backlog = bytearray()
         while True:
             data = self.rec.stdout.read(RATE * BPS // 10)
             if not data:
+                break
+            if not self.helper.ready.is_set():
+                backlog += data
+                continue
+            if backlog:
+                if not self._write(bytes(backlog)):
+                    return
+                print(f"audio pump: flushed {len(backlog) / (RATE * BPS):.1f}s "
+                      "buffered during model load", flush=True)
+                backlog.clear()
+            if not self._write(data):
                 return
-            try:
-                self.helper.proc.stdin.write(data)
-                self.helper.proc.stdin.flush()
-            except (BrokenPipeError, ValueError):
-                return
+        # Mic closed. Anything still buffered goes as soon as the helper is ready
+        # (stop() waits for this thread after wait_ready).
+        if backlog and self.helper.wait_ready(90) and self.helper.alive():
+            self._write(bytes(backlog))
+            print(f"audio pump: flushed {len(backlog) / (RATE * BPS):.1f}s "
+                  "buffered during model load", flush=True)
 
-    def _type_deltas(self):
-        for raw in self.helper.proc.stdout:
-            line = raw.decode("utf-8", "replace").rstrip("\n")
-            if line == NemotronHelper.EOT:
-                self.done_evt.set()
-                return
-            if line.startswith("+") and not self.discard:
-                delta = line[1:]
-                if delta:
-                    try:
-                        type_text(delta, raw_delta=True)
-                        self.typed_anything = True
-                    except Exception as e:
-                        print(f"ydotool error: {e!r}", flush=True)
+    def handle_line(self, line):
+        """Called from the helper's reader thread."""
+        if line == NemotronHelper.EOT:
+            self.discard = True  # anything after EOT is not ours
+            self.done_evt.set()
+            return
+        if line.startswith("+") and not self.discard:
+            delta = line[1:]
+            if delta:
+                try:
+                    type_text(delta, raw_delta=True)
+                    self.typed_anything = True
+                except Exception as e:
+                    print(f"ydotool error: {e!r}", flush=True)
+
+    def helper_died(self):
+        self.crashed = True
+        self.discard = True
+        self.done_evt.set()
 
     def stop(self, discard=False):
-        self.discard = discard
+        self.discard = discard or self.discard
         self.stop_evt.set()
         self.rec.terminate()
-        self.rec.wait(timeout=5)
-        self.pump.join(timeout=3)
-        time.sleep(0.4)  # let the helper drain the last audio from the pipe
         try:
-            self.helper.proc.send_signal(signal.SIGUSR1)
-        except Exception:
-            pass
-        self.done_evt.wait(timeout=10)
-        if self.typed_anything and not discard:
+            self.rec.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            # Blocked on a full stdout pipe (pump already gone after a helper
+            # crash): SIGTERM may not get through, so don't wait on it.
+            self.rec.kill()
+            self.rec.wait(timeout=2)
+        if self.helper.alive() and not self.crashed:
+            if not self.helper.ready.is_set():
+                # Started talking while the helper was still loading: our audio is
+                # queued in the pipe (the pump may be blocked on it) and will be
+                # decoded as soon as the helper is ready.
+                notify("Dictation: Nemotron still loading…",
+                       "Your words will appear once it is ready.", ms=20000)
+                self.helper.wait_ready(90)
+            self.pump.join(timeout=3)
+            time.sleep(0.4)  # let the helper drain the last audio from the pipe
+            try:
+                self.helper.proc.send_signal(signal.SIGUSR1)
+            except Exception:
+                pass
+            if not self.done_evt.wait(timeout=10):
+                print("stop: no EOT from helper within 10s", flush=True)
+        self.helper.session = None
+        if self.typed_anything and not self.discard:
             try:
                 type_text("", raw_delta=False)  # trailing space, like macOS
             except Exception:
@@ -388,6 +534,12 @@ def drain_fifo(fd):
 
 def main():
     ensure_fifo()
+    release_all_keys()  # a predecessor killed mid-typing may have left a key down
+    # Shutdown goes through the FIFO too, so the live session is closed (and any
+    # in-flight ydotool finishes) before we release keys and exit. Needs
+    # KillMode=mixed in the unit so systemd signals only us, not the ydotool child.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: poke_fifo(b"q"))
     helper = None
     model = None
     if ENGINE == "nemotron":
@@ -404,40 +556,81 @@ def main():
     # instead of spinning on EOF.
     fd = os.open(FIFO_PATH, os.O_RDWR)
 
-    while True:
-        data = os.read(fd, 4096)
-        if not data:
-            continue
+    def respawn_helper():
+        nonlocal helper
+        helper.close()
+        helper = NemotronHelper()
 
-        if b"c" in data:  # Esc pressed -> cancel, type nothing further
-            if session is not None:
-                session.stop(discard=True)
-                session = None
-                play("dialog-warning")
-                notify("Dictation cancelled", "Discarded (Esc).", ms=1500)
-                print("cancelled via Esc", flush=True)
+    try:
+        while True:
+            data = os.read(fd, 4096)
+            if not data:
+                continue
+
+            if b"q" in data:  # SIGTERM/SIGINT: shut down without leaving a key held
+                print("shutdown requested", flush=True)
+                if session is not None:
+                    session.stop(discard=True)
+                    session = None
+                if helper is not None:
+                    try:
+                        helper.proc.terminate()
+                    except Exception:
+                        pass
+                    helper.close()
+                return 0
+
+            if b"x" in data:  # Nemotron helper died (see NemotronHelper._read_stdout)
+                if session is not None and session.crashed:
+                    session.stop(discard=True)
+                    session = None
+                    release_all_keys()
+                    play("dialog-warning")
+                    notify("Dictation: Nemotron crashed, restarting…",
+                           "Dictation stopped. Double-tap Ctrl again in ~20 s.",
+                           icon="dialog-error", ms=6000)
+                    print("helper died mid-dictation; session ended", flush=True)
+                elif session is None:
+                    notify("Dictation: Nemotron crashed, restarting…",
+                           icon="dialog-error", ms=4000)
+                if helper is not None and not helper.alive():
+                    respawn_helper()  # warm up now so the next tap is fast
                 drain_fifo(fd)
-            continue
+                continue
 
-        if session is None:
-            if ENGINE == "nemotron":
-                if not helper.alive():
-                    notify("Dictation: restarting Nemotron…", ms=3000)
-                    helper = NemotronHelper()
-                session = NemotronSession(helper)
+            if b"c" in data:  # Esc pressed -> cancel, type nothing further
+                if session is not None:
+                    session.stop(discard=True)
+                    session = None
+                    play("dialog-warning")
+                    notify("Dictation cancelled", "Discarded (Esc).", ms=1500)
+                    print("cancelled via Esc", flush=True)
+                    drain_fifo(fd)
+                continue
+
+            if session is None:
+                body = "Text appears at each pause. Double-tap Ctrl to stop."
+                if ENGINE == "nemotron":
+                    if not helper.alive():
+                        notify("Dictation: restarting Nemotron…", ms=3000)
+                        respawn_helper()
+                    if not helper.wait_ready(1.5):
+                        body = "Nemotron is still loading; words appear once it is ready."
+                    session = NemotronSession(helper)
+                else:
+                    session = Session(model)
+                play("message-new-instant")
+                notify("🎤 Dictating…", body, ms=3600000)
             else:
-                session = Session(model)
-            play("message-new-instant")
-            notify("🎤 Dictating…",
-                   "Text appears at each pause. Double-tap Ctrl to stop.",
-                   ms=3600000)
-        else:
-            typed = session.stop()
-            session = None
-            play("message")
-            notify("Dictation off",
-                   "" if typed else "No speech detected.", ms=1500)
-            drain_fifo(fd)
+                typed = session.stop()
+                session = None
+                play("message")
+                notify("Dictation off",
+                       "" if typed else "No speech detected.", ms=1500)
+                drain_fifo(fd)
+    finally:
+        # Whatever took us down (SIGTERM, an exception), never leave a key held.
+        release_all_keys()
 
 
 if __name__ == "__main__":
