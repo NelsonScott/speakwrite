@@ -42,7 +42,7 @@ Design notes:
 - **Typing.** Output goes through ydotool/ydotoold to `/dev/uinput`, which works in every app including terminals. keyd is configured to ignore ydotoold's virtual device so the synthesized keystrokes aren't re-remapped.
 - **Esc cancel.** The daemon reads keyd's virtual keyboard device via a udev uaccess rule — it watches for Esc while dictation is active, nothing more. No keylogger-grade access, no evdev grab.
 - **Engines.**
-  - `nemotron` (default): NVIDIA `nemotron-speech-streaming-en-0.6b`, a cache-aware streaming FastConformer-RNNT running under NeMo in its own Python 3.12 venv. Emits an append-only word stream — words are typed as they're recognized and never retracted, which is what makes true word-by-word typing safe. ~1.5 GB VRAM. Accuracy is in the offline Whisper large-v3 class.
+  - `nemotron` (default): NVIDIA `nemotron-speech-streaming-en-0.6b`, a cache-aware streaming FastConformer-RNNT running under NeMo in its own Python 3.12 venv. Emits an append-only word stream — words are typed as they're recognized and never retracted, which is what makes true word-by-word typing safe. About 3.3 GB VRAM as `nvidia-smi` reports it, and it stays there however long you talk. Accuracy is in the offline Whisper large-v3 class.
   - `whisper`: faster-whisper large-v3 fp16 (~46x realtime on an RTX 5090). silero-VAD detects pauses; each phrase is transcribed and typed at the pause. A `no_speech_prob` filter drops hallucinated segments.
 - **GPU optional.** Both engines run on CPU: nemotron 0.6B is faster than realtime on CPU, and the whisper engine falls back to `small` int8.
 
@@ -77,6 +77,8 @@ Environment variables, set via `systemctl --user edit dictate.service` or a drop
 | `DICTATE_LANG` | `en` | Language hint (whisper engine; nemotron model is English-only) |
 | `DICTATE_PAUSE_MS` | engine default | Silence length that commits a phrase (whisper engine) |
 | `DICTATE_KEY_DELAY` | engine default | Per-keystroke delay passed to ydotool, ms |
+| `DICTATE_IDLE_STOP_S` | `120` | Stop by itself after this many seconds with no new words (nemotron engine; `0` = never) |
+| `DICTATE_MAX_S` | `600` | Stop by itself after this many seconds in total (nemotron engine; `0` = never) |
 | `DICTATE_NO_TYPE` | unset | Transcribe but don't type (debugging) |
 | `NEMOTRON_STEP_MS` | model default | Streaming chunk step; smaller = lower latency, more GPU |
 | `NEMOTRON_RIGHT_CONTEXT` | model default | Right-context frames; larger = better accuracy, more lag |
@@ -96,6 +98,7 @@ Environment variables, set via `systemctl --user edit dictate.service` or a drop
 - **US-QWERTY assumption.** Typing goes through uinput keycodes; non-US layouts will get wrong characters for some symbols. Unicode input is normalized to ASCII first.
 - **Typing follows focus.** Words go to whatever window is focused *at that moment*. Switch windows mid-sentence and the rest of the sentence follows you.
 - **Esc is observed, not consumed.** The focused app also receives the Esc that cancels dictation (e.g. it may close a dialog).
+- **Dictations end by themselves.** A dictation left on stops after 2 minutes without new words, or after 10 minutes in total. What was typed stays. Both limits are configurable (see above).
 - English is the only well-tested language; the nemotron model is English-only.
 
 ## Uninstall

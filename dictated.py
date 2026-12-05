@@ -20,6 +20,10 @@ Config via environment (all optional):
     DICTATE_STREAM     1 = type at every pause (default), 0 = only on stop
     DICTATE_PAUSE_MS   silence that commits a phrase    (default: 700)
     DICTATE_KEY_DELAY  ydotool ms/keystroke             (default: 5)
+    DICTATE_IDLE_STOP_S  stop by itself after this long with no new words
+                       (default: 120; 0 = never). Nemotron engine only.
+    DICTATE_MAX_S      stop by itself after this long in total
+                       (default: 600; 0 = never). Nemotron engine only.
     DICTATE_NO_TYPE    if set, print transcript instead of typing (testing)
     DICTATE_INPUT_CMD  override mic capture command (testing; must emit raw
                        s16le 16kHz mono on stdout)
@@ -50,6 +54,11 @@ LANG = os.environ.get("DICTATE_LANG", "en")
 STREAM = os.environ.get("DICTATE_STREAM", "1") != "0"
 PAUSE_MS = int(os.environ.get("DICTATE_PAUSE_MS", "450"))
 NO_TYPE = bool(os.environ.get("DICTATE_NO_TYPE"))
+# A dictation left on by mistake keeps a hot mic typing into whatever has focus.
+# Real dictations rarely pass a few minutes, so stop on a long silence and at a
+# hard ceiling.
+IDLE_STOP_S = float(os.environ.get("DICTATE_IDLE_STOP_S", "120"))
+MAX_S = float(os.environ.get("DICTATE_MAX_S", "600"))
 
 RATE = 16000
 BPS = 2  # bytes/sample, s16le mono
@@ -410,6 +419,8 @@ class NemotronSession:
         self.crashed = False
         self.done_evt = threading.Event()
         self.stop_evt = threading.Event()  # for the esc watcher
+        self.started = self.last_words = time.monotonic()
+        self.timed_out = None  # why the watchdog asked for a stop, if it did
         self.rec = subprocess.Popen(
             INPUT_CMD, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
@@ -419,6 +430,20 @@ class NemotronSession:
             target=esc_watcher, args=(self.stop_evt,), daemon=True)
         self.pump.start()
         self.escwatch.start()
+        threading.Thread(target=self._watchdog, daemon=True).start()
+
+    def _watchdog(self):
+        """Ask the main loop (FIFO byte "w"; "t" is the toggle) to end a dictation left running."""
+        while not self.stop_evt.wait(1):
+            now = time.monotonic()
+            if MAX_S and now - self.started > MAX_S:
+                self.timed_out = f"{MAX_S / 60:.0f} min limit reached"
+            elif (IDLE_STOP_S and self.helper.ready.is_set()
+                    and now - self.last_words > IDLE_STOP_S):
+                self.timed_out = f"no speech for {IDLE_STOP_S:.0f} s"
+            if self.timed_out:
+                poke_fifo(b"w")
+                return
 
     def _write(self, data):
         try:
@@ -467,6 +492,7 @@ class NemotronSession:
         if line.startswith("+") and not self.discard:
             delta = line[1:]
             if delta:
+                self.last_words = time.monotonic()
                 try:
                     type_text(delta, raw_delta=True)
                     self.typed_anything = True
@@ -605,6 +631,19 @@ def main():
                     play("dialog-warning")
                     notify("Dictation cancelled", "Discarded (Esc).", ms=1500)
                     print("cancelled via Esc", flush=True)
+                    drain_fifo(fd)
+                continue
+
+            if b"w" in data:  # watchdog: dictation left on (see _watchdog)
+                # timed_out is per session, so a stale byte cannot stop a newer one
+                if session is not None and getattr(session, "timed_out", None):
+                    why = session.timed_out
+                    secs = time.monotonic() - session.started
+                    session.stop()  # keep what was typed
+                    session = None
+                    play("message")
+                    notify("Dictation stopped by itself", why, ms=8000)
+                    print(f"auto-stopped after {secs:.0f}s: {why}", flush=True)
                     drain_fifo(fd)
                 continue
 

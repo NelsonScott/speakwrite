@@ -38,6 +38,10 @@ STEP_BYTES = RATE * 2 * STEP_MS // 1000
 # right-attention context (model card: [70,1]=160ms ... [70,13]=1.12s lookahead)
 RIGHT_CTX = int(os.environ.get("NEMOTRON_RIGHT_CONTEXT", "1"))
 HOLD = 2   # right-edge mel frames shift as audio grows; hold them back
+HOP = 160  # samples per mel frame (10 ms at 16 kHz)
+# Mel frames of already-sent audio kept as left context when featurizing. A frame
+# only sees ~256 samples either side, so a few frames would do; 50 is generous.
+MARGIN = 50
 EOT = "\x04"
 READY = "ready"  # stdout line once the model is loaded (deltas always start with "+")
 
@@ -56,12 +60,25 @@ def extract_text(hyps):
     return (h.text if hasattr(h, "text") else h) or ""
 
 
+def vram_note():
+    """GPU memory for the "dictation done" log line. "reserved" is what this process
+    holds on the card; if it climbs from one dictation to the next, something grows."""
+    if not torch.cuda.is_available():
+        return ""
+    mib = 1 << 20
+    peak = torch.cuda.max_memory_allocated() // mib
+    torch.cuda.reset_peak_memory_stats()
+    return (f", vram in use {torch.cuda.memory_allocated() // mib} MiB "
+            f"(peak {peak}), reserved {torch.cuda.memory_reserved() // mib} MiB")
+
+
 class Decoder:
     """Wraps one dictation's streaming state; reset() starts the next one."""
 
-    def __init__(self, model, sbuffer):
+    def __init__(self, model, sbuffer, windowed=True):
         self.model = model
         self.sbuffer = sbuffer
+        self.windowed = windowed
         self.reset(emit_deltas=False)
 
     def reset(self, emit_deltas=True):
@@ -71,7 +88,9 @@ class Decoder:
         self.pred_out = None
         self.step = 0
         self.emitted = ""
-        self.all_audio = np.zeros(0, dtype=np.float32)
+        self.audio = np.zeros(0, dtype=np.float32)  # tail of the dictation, see feed()
+        self.audio_f0 = 0     # mel frame index (in the whole dictation) of audio[0]
+        self.samples = 0      # samples in the whole dictation so far
         self.frames_sent = 0
         self.stream_id = -1
         self.emit_deltas = emit_deltas
@@ -80,18 +99,28 @@ class Decoder:
     def feed(self, raw_bytes, final=False):
         if raw_bytes:
             samples = np.frombuffer(raw_bytes, np.int16).astype(np.float32) / 32768.0
-            self.all_audio = np.concatenate([self.all_audio, samples])
-        if self.all_audio.size < 400:  # under one mel window: nothing to do
+            self.audio = np.concatenate([self.audio, samples])
+            self.samples += samples.size
+        if self.samples < 400:  # under one mel window: nothing to do
             return
-        # Featurize the WHOLE dictation so far (cheap on GPU) and append only
-        # NEW frames: per-snippet featurization glitches at chunk boundaries.
-        feats, flen = self.sbuffer.preprocess_audio(self.all_audio)
-        usable = int(flen) - (0 if final else HOLD)
+        # Featurize the audio not yet sent plus MARGIN frames of what came before,
+        # and append only the NEW frames. Per-snippet featurization glitches at
+        # chunk boundaries; the margin puts the boundary well inside audio whose
+        # frames were already sent. This used to featurize the WHOLE dictation on
+        # every hop: the GPU buffers grew with its length, PyTorch kept them
+        # reserved, and one 10-minute dictation left this process holding 10 GB
+        # of VRAM until the next restart (2026-12-05).
+        feats, flen = self.sbuffer.preprocess_audio(self.audio)
+        usable = self.audio_f0 + int(flen) - (0 if final else HOLD)
         if usable > self.frames_sent:
-            new = feats[:, :, self.frames_sent:usable]
+            new = feats[:, :, self.frames_sent - self.audio_f0:usable - self.audio_f0]
             self.frames_sent = usable
             _, _, sid = self.sbuffer.append_processed_signal(new, stream_id=self.stream_id)
             self.stream_id = 0 if sid is None or sid < 0 else sid
+        if self.windowed:
+            f0 = max(self.audio_f0, self.frames_sent - MARGIN)
+            self.audio = self.audio[(f0 - self.audio_f0) * HOP:]
+            self.audio_f0 = f0
         for chunk_audio, chunk_lengths in self.sbuffer:
             with torch.inference_mode():
                 (
@@ -145,7 +174,8 @@ def main():
     sbuffer = CacheAwareStreamingAudioBuffer(
         model=model, online_normalization=online_norm, pad_and_drop_preencoded=False
     )
-    dec = Decoder(model, sbuffer)
+    # A preprocessor that normalizes over the whole utterance needs all of it.
+    dec = Decoder(model, sbuffer, windowed=not online_norm)
     dec.feed(b"\x00\x00" * RATE, final=True)  # warm up CUDA kernels on 1s silence
     dec.reset()
     scfg = model.encoder.streaming_cfg
@@ -173,7 +203,8 @@ def main():
         take = len(pending) & ~1
         dec.feed(pending[:take], final=True)
         print(EOT, flush=True)
-        log(f"dictation done (late): {dec.step} steps, {len(dec.emitted)} chars")
+        log(f"dictation done (late): {dec.step} steps, {len(dec.emitted)} chars"
+            + vram_note())
         dec.reset()
         flush_req.clear()
 
@@ -223,7 +254,8 @@ def main():
             dec.feed(pending[:take], final=True)
             pending = b""
             print(EOT, flush=True)
-            log(f"dictation done: {dec.step} steps, {len(dec.emitted)} chars")
+            log(f"dictation done: {dec.step} steps, {len(dec.emitted)} chars"
+                + vram_note())
             dec.reset()
             flush_req.clear()
             continue
@@ -234,7 +266,7 @@ def main():
             hop_ms = (time.monotonic() - t_hop) * 1000
             if hop_ms > 400:
                 log(f"SLOW HOP: {hop_ms:.0f}ms at step {dec.step} "
-                    f"({dec.all_audio.size / RATE:.1f}s into dictation) — "
+                    f"({dec.samples / RATE:.1f}s into dictation) — "
                     f"likely GPU contention (ollama/game?)")
             pending = pending[STEP_BYTES:]
 
