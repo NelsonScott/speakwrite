@@ -23,14 +23,21 @@ MSG
   exit 0
 fi
 
-echo ">>> dictation: python venv + faster-whisper"
+# Both environments run on a Python that uv owns, never on Fedora's: a Fedora release
+# upgrade replaces the system Python and kills every environment built on it.
+make_env() { # make_env <dir> <python version>: keeps an env that already runs on uv's Python
+  local real; real="$(readlink -f "$1/bin/python" 2>/dev/null || true)"
+  if [[ -x "$real" && "$real" != /usr/* ]]; then return; fi
+  uv venv --clear --managed-python --python "$2" "$1"
+}
+command -v uv >/dev/null || sudo dnf install -y uv
+
+echo ">>> dictation: python env + faster-whisper"
 mkdir -p "$DEST"
-# --system-site-packages: evdev (Esc-cancel) comes from the python3-evdev RPM
-[[ -x "$DEST/venv/bin/python" ]] || python3 -m venv --system-site-packages "$DEST/venv"
-grep -q "include-system-site-packages = true" "$DEST/venv/pyvenv.cfg" || \
-  sed -i 's/include-system-site-packages = false/include-system-site-packages = true/' "$DEST/venv/pyvenv.cfg"
-"$DEST/venv/bin/pip" install -q --upgrade pip faster-whisper
-rpm -q python3-evdev >/dev/null 2>&1 || sudo dnf install -y python3-evdev
+# evdev (Esc-cancel) is compiled on install, so it needs a C compiler and kernel headers
+rpm -q gcc kernel-headers >/dev/null 2>&1 || sudo dnf install -y gcc kernel-headers
+make_env "$DEST/venv" 3.14
+uv pip install -q --upgrade --python "$DEST/venv/bin/python" faster-whisper evdev
 
 echo ">>> dictation: daemon + toggle script"
 install -m 0755 "$HERE/dictated.py" "$DEST/dictated.py"
@@ -49,12 +56,12 @@ KERNEL=="event*", ATTRS{name}=="keyd virtual keyboard", TAG+="uaccess"
 EOF
 sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=input || true
 
-echo ">>> dictation: Nemotron streaming engine (own py3.12 venv — NeMo does not"
-echo "    build on Fedora's newer system Python; this install is several GB)"
-rpm -q python3.12 python3.12-devel >/dev/null 2>&1 || sudo dnf install -y python3.12 python3.12-devel
-[[ -x "$DEST/nemo-venv/bin/python" ]] || python3.12 -m venv "$DEST/nemo-venv"
-"$DEST/nemo-venv/bin/pip" install -q --upgrade pip
-"$DEST/nemo-venv/bin/pip" install -q "nemo_toolkit[asr]"
+echo ">>> dictation: Nemotron streaming engine (own Python 3.12 env, which NeMo"
+echo "    needs; this install is several GB)"
+make_env "$DEST/nemo-venv" 3.12
+# numba floor: without it uv picks a 2021 numba that cannot build on 3.12.
+# torch pin: NeMo 3.0 does not load on torch 2.16 (torch.jit.script is gone).
+uv pip install -q --python "$DEST/nemo-venv/bin/python" "nemo_toolkit[asr]" "numba>=0.60" "torch==2.13.0"
 install -m 0755 "$HERE/nemotron_stream.py" "$DEST/nemotron_stream.py"
 
 echo ">>> dictation: systemd user services"

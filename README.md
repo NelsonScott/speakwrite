@@ -62,6 +62,7 @@ cd speakwrite
 - udev rules: uaccess on keyd's virtual keyboard (Esc cancel) and uinput access for ydotool
 - systemd user units: `dictate.service` and `ydotoold.service`
 - two Python venvs under the install prefix (NeMo needs its own 3.12 venv; whisper gets the other)
+  built with [uv](https://docs.astral.sh/uv/) on its own Python, so a Fedora release upgrade cannot break them
 - model downloads on first run (cached locally)
 
 Log out and back in once so the udev rules and user services pick up cleanly.
